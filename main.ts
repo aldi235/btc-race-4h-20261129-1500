@@ -176,16 +176,20 @@ await runBars({
       localHeld -= qty;
       if (orders.length >= 16) return orders;
     }
-    // Buy a slice back once it has retraced RETRACE_BPS below its fill price.
+    // Buy slices back once they have retraced RETRACE_BPS below their fill price.
     // (A closing buy needs no fill tracking: the slice is already closed.)
-    while (openSells.length > 0) {
-      const top = openSells[openSells.length - 1];
-      if (top.fill === null || closeUsdc > top.fill * (1 - retrace)) break;
+    // Scan every open slice, not just the top of the stack: fills on one bar walk
+    // the pool, so the last slice filled is several bps worse than the first, and
+    // its retracement threshold is that much lower — letting it gate the whole
+    // stack would stall every buyback behind the worst fill.
+    for (let i = openSells.length - 1; i >= 0; i--) {
+      const s = openSells[i];
+      if (s.fill === null || closeUsdc > s.fill * (1 - retrace)) continue;
       if (localCash < sliceUnits(state) || localPos + sliceUnits(state) > equity) break;
       const id = freshId();
       orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: sliceUnits(state), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-      openSells.pop();
-      nextSell = top.level;
+      openSells.splice(i, 1);
+      nextSell = Math.min(nextSell, s.level);
       localCash -= sliceUnits(state);
       localPos += sliceUnits(state);
       localHeld += qtyForValue(state, sliceUnits(state), state.close(SYMBOL)!);
@@ -204,19 +208,21 @@ await runBars({
       localHeld += qtyForValue(state, sliceUnits(state), state.close(SYMBOL)!);
       if (orders.length >= 16) return orders;
     }
-    // Sell a bought slice back once it has recovered RETRACE_BPS above its fill price.
-    // (A closing sell needs no fill tracking: the slice is already closed.)
-    while (openBuys.length > 0) {
-      const top = openBuys[openBuys.length - 1];
-      if (top.fill === null || closeUsdc < top.fill * (1 + retrace)) break;
+    // Sell bought slices back once they have recovered RETRACE_BPS above their
+    // fill price. (A closing sell needs no fill tracking: the slice is already
+    // closed.) Scan every open slice: as with buybacks, the worst-filled slice
+    // must not gate the rest of the stack.
+    for (let i = openBuys.length - 1; i >= 0; i--) {
+      const s = openBuys[i];
+      if (s.fill === null || closeUsdc < s.fill * (1 + retrace)) continue;
       if (localPos - sliceUnits(state) < 0n) break;
       const qty = sellQty(state, localHeld);
       if (qty === null || qty === 0n) break;
       const value = state.value(SYMBOL, qty);
       const id = freshId();
       orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
-      openBuys.pop();
-      nextBuy = top.level;
+      openBuys.splice(i, 1);
+      nextBuy = Math.max(nextBuy, s.level);
       localPos -= value;
       localCash += value;
       localHeld -= qty;
