@@ -8,12 +8,13 @@
 // up to 180 bps and sharp V-reversals (a -73 bp drop in ten minutes, then a bounce).
 // Gridline therefore holds a long-biased core (55% of equity) to capture the drift,
 // and runs a trailing grid of $100 slices around it: it sells a slice each time the
-// log-price climbs one grid step (11 bps) and buys it back once the price has
+// log-price climbs one grid step (10 bps) and buys it back once the price has
 // retraced 9 bps below that slice's fill price; symmetrically it buys slices into
 // dips and sells them back on a 9 bp recovery. Every round trip is defined by fixed
 // prices, so its gross capture is known up front instead of drifting with a moving
 // average, and the grid keeps trading in quiet hours as well as volatile ones
-// (about 160 trades over the 1,440-bar dev window, spread across every 4-hour block).
+// (about 117 trades over the 1,440-bar dev window, 22 of them in the 15:00-19:00 UTC
+// block that matches the race window).
 //
 // Determinism: pure functions of the bars seen so far (log-price levels, fill prices
 // reported by the harness). No clock, no environment, no randomness, no network.
@@ -64,7 +65,7 @@ function gridStep(): number {
   return GRID_BPS / 10000;
 }
 
-/** The log-price level of a USDC price: which 11 bp bucket it sits in. */
+/** The log-price level of a USDC price: which grid-step bucket it sits in. */
 function levelOf(priceUsdc: number): number {
   return Math.floor(Math.log(priceUsdc) / gridStep());
 }
