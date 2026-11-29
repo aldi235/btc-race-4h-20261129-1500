@@ -74,24 +74,24 @@ function sliceUnits(state: BarsState): bigint {
   return BigInt(SLICE_USDC) * 10n ** BigInt(state.hello.capital.quote_scale);
 }
 
-/** Quantity of the symbol worth `targetUsdc` at `priceRaw` (the symbol's price_scale). */
-function qtyForUsdc(state: BarsState, targetUsdc: number, priceRaw: bigint): bigint {
+/** Quantity of the symbol worth `valueUnits` quote units at `priceRaw` (the symbol's price_scale). */
+function qtyForValue(state: BarsState, valueUnits: bigint, priceRaw: bigint): bigint {
   const sym = state.symbols.get(SYMBOL)!;
-  const num = BigInt(targetUsdc) * 10n ** BigInt(sym.qty_scale + sym.price_scale);
+  const num = valueUnits * 10n ** BigInt(sym.qty_scale + sym.price_scale);
   const den = priceRaw * 10n ** BigInt(state.hello.capital.quote_scale);
   return num / den;
 }
 
 /** A sell of about one slice, sized so its value at the latest close clears the minimum. */
-function sellQty(state: BarsState): bigint | null {
+function sellQty(state: BarsState, held: bigint): bigint | null {
   const close = state.close(SYMBOL);
   if (close === null) return null;
   const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
   // Aim a touch above the minimum so truncation can never push it under.
-  let qty = qtyForUsdc(state, SLICE_USDC + 1, close);
+  const targetUnits = BigInt(SLICE_USDC + 1) * 10n ** BigInt(state.hello.capital.quote_scale);
+  let qty = qtyForValue(state, targetUnits, close);
   for (let i = 0; i < 4 && state.value(SYMBOL, qty) < minNotional; i++) qty += 1n;
   if (state.value(SYMBOL, qty) < minNotional) return null;
-  const held = state.positions.get(SYMBOL)?.qty ?? 0n;
   return qty > held ? held : qty;
 }
 
@@ -134,16 +134,22 @@ await runBars({
 
     const orders: (BuyInput | SellInput)[] = [];
     const equity = state.equity;
-    const cash = state.cash;
-    const posVal = state.value(SYMBOL, state.positions.get(SYMBOL)?.qty ?? 0n);
+    // Local books, updated as this reply's orders are queued: the harness state does
+    // not include them yet, so the guards below must read these, not state, or one
+    // bar could queue more buys than the cash covers or more sells than it holds.
+    let localCash = state.cash;
+    let localPos = state.value(SYMBOL, state.positions.get(SYMBOL)?.qty ?? 0n);
+    let localHeld = state.positions.get(SYMBOL)?.qty ?? 0n;
 
     if (!started) {
       // The core: 55% of the cash, bought once, then held to the end of the window.
-      const notional = (cash * CORE_NUM) / CORE_DEN;
+      // (Not tracked in `pending`: it is no grid slice, so no fill price is needed.)
+      const notional = (localCash * CORE_NUM) / CORE_DEN;
       if (notional >= sliceUnits(state)) {
-        const id = freshId();
-        pending.set(id, { kind: 'buy', level: levelOf(closeUsdc) });
-        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: freshId() });
+        localCash -= notional;
+        localPos += notional;
+        localHeld += qtyForValue(state, notional, state.close(SYMBOL)!);
       }
       started = true;
       nextSell = levelOf(closeUsdc) + 1;
@@ -152,56 +158,68 @@ await runBars({
     }
 
     const lvl = levelOf(closeUsdc);
-    const step = gridStep();
-    void step;
     const retrace = RETRACE_BPS / 10000;
 
     // Sell a slice each time the price climbs one grid level.
     while (lvl >= nextSell && openSells.length < MAX_SLICES) {
-      if (posVal - sliceUnits(state) < 0n) break;
-      const qty = sellQty(state);
+      if (localPos - sliceUnits(state) < 0n) break;
+      const qty = sellQty(state, localHeld);
       if (qty === null || qty === 0n) break;
+      const value = state.value(SYMBOL, qty);
       const id = freshId();
       pending.set(id, { kind: 'sell', level: nextSell });
       openSells.push({ level: nextSell, fill: null });
       nextSell += 1;
       orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      localPos -= value;
+      localCash += value;
+      localHeld -= qty;
       if (orders.length >= 16) return orders;
     }
     // Buy a slice back once it has retraced RETRACE_BPS below its fill price.
     while (openSells.length > 0) {
       const top = openSells[openSells.length - 1];
       if (top.fill === null || closeUsdc > top.fill * (1 - retrace)) break;
-      if (cash < sliceUnits(state) || posVal + sliceUnits(state) > equity) break;
+      if (localCash < sliceUnits(state) || localPos + sliceUnits(state) > equity) break;
       const id = freshId();
       pending.set(id, { kind: 'buy', level: top.level });
       orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: sliceUnits(state), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
       openSells.pop();
       nextSell = top.level;
+      localCash -= sliceUnits(state);
+      localPos += sliceUnits(state);
+      localHeld += qtyForValue(state, sliceUnits(state), state.close(SYMBOL)!);
       if (orders.length >= 16) return orders;
     }
     // Buy a slice each time the price falls one grid level.
     while (lvl <= nextBuy && openBuys.length < MAX_SLICES) {
-      if (cash < sliceUnits(state) || posVal + sliceUnits(state) > equity) break;
+      if (localCash < sliceUnits(state) || localPos + sliceUnits(state) > equity) break;
       const id = freshId();
       pending.set(id, { kind: 'buy', level: nextBuy });
       openBuys.push({ level: nextBuy, fill: null });
       nextBuy -= 1;
       orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: sliceUnits(state), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      localCash -= sliceUnits(state);
+      localPos += sliceUnits(state);
+      localHeld += qtyForValue(state, sliceUnits(state), state.close(SYMBOL)!);
       if (orders.length >= 16) return orders;
     }
     // Sell a bought slice back once it has recovered RETRACE_BPS above its fill price.
     while (openBuys.length > 0) {
       const top = openBuys[openBuys.length - 1];
       if (top.fill === null || closeUsdc < top.fill * (1 + retrace)) break;
-      if (posVal - sliceUnits(state) < 0n) break;
-      const qty = sellQty(state);
+      if (localPos - sliceUnits(state) < 0n) break;
+      const qty = sellQty(state, localHeld);
       if (qty === null || qty === 0n) break;
+      const value = state.value(SYMBOL, qty);
       const id = freshId();
       pending.set(id, { kind: 'sell', level: top.level });
       orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
       openBuys.pop();
       nextBuy = top.level;
+      localPos -= value;
+      localCash += value;
+      localHeld -= qty;
       if (orders.length >= 16) return orders;
     }
     return orders;
