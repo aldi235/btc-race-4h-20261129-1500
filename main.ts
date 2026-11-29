@@ -1,0 +1,209 @@
+// Gridline — a cbBTC trailing-grid scalper for make.fun's btc-race-4h-20261129-1500.
+//
+// The idea, in one paragraph: one-minute cbBTC moves are tiny (the median absolute
+// 1-minute return on the dev window is under 1 bp and 30% of bars are flat), while a
+// full round trip costs about 15 bps at the $100 minimum size (4 bps fee + 2 bps
+// slippage + a few bps of pool impact). So no single-minute signal can pay for a
+// trade. The money is in the swings: the dev day drifted +1.04% with hourly ranges
+// up to 180 bps and sharp V-reversals (a -73 bp drop in ten minutes, then a bounce).
+// Gridline therefore holds a long-biased core (55% of equity) to capture the drift,
+// and runs a trailing grid of $100 slices around it: it sells a slice each time the
+// log-price climbs one grid step (11 bps) and buys it back once the price has
+// retraced 9 bps below that slice's fill price; symmetrically it buys slices into
+// dips and sells them back on a 9 bp recovery. Every round trip is defined by fixed
+// prices, so its gross capture is known up front instead of drifting with a moving
+// average, and the grid keeps trading in quiet hours as well as volatile ones
+// (about 160 trades over the 1,440-bar dev window, spread across every 4-hour block).
+//
+// Determinism: pure functions of the bars seen so far (log-price levels, fill prices
+// reported by the harness). No clock, no environment, no randomness, no network.
+
+import { runBars, type Bar, type BarsState, type BuyInput, type Fill, type SellInput } from './vendor/makefun-bars.ts';
+
+const SYMBOL = 'CBBTC';
+/** Grid step in basis points: one log-price level is 11 bps wide. */
+const GRID_BPS = 11;
+/** Retracement in basis points a slice must give back before it is closed. */
+const RETRACE_BPS = 9;
+/** Share of the starting cash bought as the long-biased core (55%). */
+const CORE_NUM = 55n;
+const CORE_DEN = 100n;
+/** Bars of history before the first trade (the grid needs a level to anchor on). */
+const WARMUP_BARS = 40;
+/** One grid slice, in USDC. The minimum buy is $100, so slices are exactly that. */
+const SLICE_USDC = 100;
+/** Most grid slices open at once on either side (position stays within 0..100%). */
+const MAX_SLICES = 5;
+/** Slippage cap per order, in bps: 1-minute moves are far smaller than this. */
+const MAX_SLIPPAGE_BPS = 300;
+
+/** One open grid slice: the level it was opened at and the price it filled at. */
+interface Slice {
+  level: number;
+  /** Fill price in USDC, or null while its fill has not been reported yet. */
+  fill: number | null;
+}
+
+/** A pending order, waiting for its fill to be reported in a later batch. */
+interface Pending {
+  kind: 'sell' | 'buy';
+  level: number;
+}
+
+let seen = 0;
+let started = false;
+/** Next log-price level (an integer) at which a slice is sold / bought. */
+let nextSell = 0;
+let nextBuy = 0;
+const openSells: Slice[] = [];
+const openBuys: Slice[] = [];
+const pending = new Map<string, Pending>();
+let orderNo = 1;
+
+function gridStep(): number {
+  return GRID_BPS / 10000;
+}
+
+/** The log-price level of a USDC price: which 11 bp bucket it sits in. */
+function levelOf(priceUsdc: number): number {
+  return Math.floor(Math.log(priceUsdc) / gridStep());
+}
+
+/** $100 in quote units (USDC has 6 decimals). */
+function sliceUnits(state: BarsState): bigint {
+  return BigInt(SLICE_USDC) * 10n ** BigInt(state.hello.capital.quote_scale);
+}
+
+/** Quantity of the symbol worth `targetUsdc` at `priceRaw` (the symbol's price_scale). */
+function qtyForUsdc(state: BarsState, targetUsdc: number, priceRaw: bigint): bigint {
+  const sym = state.symbols.get(SYMBOL)!;
+  const num = BigInt(targetUsdc) * 10n ** BigInt(sym.qty_scale + sym.price_scale);
+  const den = priceRaw * 10n ** BigInt(state.hello.capital.quote_scale);
+  return num / den;
+}
+
+/** A sell of about one slice, sized so its value at the latest close clears the minimum. */
+function sellQty(state: BarsState): bigint | null {
+  const close = state.close(SYMBOL);
+  if (close === null) return null;
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  // Aim a touch above the minimum so truncation can never push it under.
+  let qty = qtyForUsdc(state, SLICE_USDC + 1, close);
+  for (let i = 0; i < 4 && state.value(SYMBOL, qty) < minNotional; i++) qty += 1n;
+  if (state.value(SYMBOL, qty) < minNotional) return null;
+  const held = state.positions.get(SYMBOL)?.qty ?? 0n;
+  return qty > held ? held : qty;
+}
+
+function freshId(): string {
+  return `g${orderNo++}`;
+}
+
+/** Fold this batch's fills into the grid: confirm fill prices, drop rejected orders. */
+function applyFills(state: BarsState, fills: Fill[]): void {
+  for (const fill of fills) {
+    const p = pending.get(fill.client_id);
+    if (p === undefined) continue;
+    pending.delete(fill.client_id);
+    const stack = p.kind === 'sell' ? openSells : openBuys;
+    const idx = stack.findIndex((s) => s.level === p.level && s.fill === null);
+    if (fill.status !== 'filled') {
+      // The order never filled: take its slice back out and free its level.
+      if (idx >= 0) stack.splice(idx, 1);
+      if (p.kind === 'sell') nextSell = Math.min(nextSell, p.level);
+      else nextBuy = Math.max(nextBuy, p.level);
+      continue;
+    }
+    if (idx >= 0) {
+      const sym = state.symbols.get(fill.symbol);
+      const scale = sym === undefined ? 5 : sym.price_scale;
+      stack[idx].fill = Number(fill.price) / 10 ** scale;
+    }
+  }
+}
+
+await runBars({
+  onBatch(state, batch) {
+    applyFills(state, batch.fills);
+    const bars = batch.bars.filter((b: Bar) => b.symbol === SYMBOL);
+    if (bars.length === 0) return [];
+    const bar = bars[bars.length - 1];
+    const closeUsdc = Number(bar.c) / 10 ** (state.symbols.get(SYMBOL)?.price_scale ?? 5);
+    seen += 1;
+    if (seen <= WARMUP_BARS) return [];
+
+    const orders: (BuyInput | SellInput)[] = [];
+    const equity = state.equity;
+    const cash = state.cash;
+    const posVal = state.value(SYMBOL, state.positions.get(SYMBOL)?.qty ?? 0n);
+
+    if (!started) {
+      // The core: 55% of the cash, bought once, then held to the end of the window.
+      const notional = (cash * CORE_NUM) / CORE_DEN;
+      if (notional >= sliceUnits(state)) {
+        const id = freshId();
+        pending.set(id, { kind: 'buy', level: levelOf(closeUsdc) });
+        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      }
+      started = true;
+      nextSell = levelOf(closeUsdc) + 1;
+      nextBuy = levelOf(closeUsdc) - 1;
+      return orders;
+    }
+
+    const lvl = levelOf(closeUsdc);
+    const step = gridStep();
+    void step;
+    const retrace = RETRACE_BPS / 10000;
+
+    // Sell a slice each time the price climbs one grid level.
+    while (lvl >= nextSell && openSells.length < MAX_SLICES) {
+      if (posVal - sliceUnits(state) < 0n) break;
+      const qty = sellQty(state);
+      if (qty === null || qty === 0n) break;
+      const id = freshId();
+      pending.set(id, { kind: 'sell', level: nextSell });
+      openSells.push({ level: nextSell, fill: null });
+      nextSell += 1;
+      orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      if (orders.length >= 16) return orders;
+    }
+    // Buy a slice back once it has retraced RETRACE_BPS below its fill price.
+    while (openSells.length > 0) {
+      const top = openSells[openSells.length - 1];
+      if (top.fill === null || closeUsdc > top.fill * (1 - retrace)) break;
+      if (cash < sliceUnits(state) || posVal + sliceUnits(state) > equity) break;
+      const id = freshId();
+      pending.set(id, { kind: 'buy', level: top.level });
+      orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: sliceUnits(state), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      openSells.pop();
+      nextSell = top.level;
+      if (orders.length >= 16) return orders;
+    }
+    // Buy a slice each time the price falls one grid level.
+    while (lvl <= nextBuy && openBuys.length < MAX_SLICES) {
+      if (cash < sliceUnits(state) || posVal + sliceUnits(state) > equity) break;
+      const id = freshId();
+      pending.set(id, { kind: 'buy', level: nextBuy });
+      openBuys.push({ level: nextBuy, fill: null });
+      nextBuy -= 1;
+      orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: sliceUnits(state), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      if (orders.length >= 16) return orders;
+    }
+    // Sell a bought slice back once it has recovered RETRACE_BPS above its fill price.
+    while (openBuys.length > 0) {
+      const top = openBuys[openBuys.length - 1];
+      if (top.fill === null || closeUsdc < top.fill * (1 + retrace)) break;
+      if (posVal - sliceUnits(state) < 0n) break;
+      const qty = sellQty(state);
+      if (qty === null || qty === 0n) break;
+      const id = freshId();
+      pending.set(id, { kind: 'sell', level: top.level });
+      orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
+      openBuys.pop();
+      nextBuy = top.level;
+      if (orders.length >= 16) return orders;
+    }
+    return orders;
+  },
+});
