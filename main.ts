@@ -24,7 +24,7 @@ const SYMBOL = 'CBBTC';
 /** Grid step in basis points: one log-price level is 11 bps wide. */
 const GRID_BPS = 11;
 /** Retracement in basis points a slice must give back before it is closed. */
-const RETRACE_BPS = 9;
+const RETRACE_BPS = 7;
 /** Share of the starting cash bought as the long-biased core (55%). */
 const CORE_NUM = 55n;
 const CORE_DEN = 100n;
@@ -177,12 +177,12 @@ await runBars({
       if (orders.length >= 16) return orders;
     }
     // Buy a slice back once it has retraced RETRACE_BPS below its fill price.
+    // (A closing buy needs no fill tracking: the slice is already closed.)
     while (openSells.length > 0) {
       const top = openSells[openSells.length - 1];
       if (top.fill === null || closeUsdc > top.fill * (1 - retrace)) break;
       if (localCash < sliceUnits(state) || localPos + sliceUnits(state) > equity) break;
       const id = freshId();
-      pending.set(id, { kind: 'buy', level: top.level });
       orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: sliceUnits(state), max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
       openSells.pop();
       nextSell = top.level;
@@ -205,6 +205,7 @@ await runBars({
       if (orders.length >= 16) return orders;
     }
     // Sell a bought slice back once it has recovered RETRACE_BPS above its fill price.
+    // (A closing sell needs no fill tracking: the slice is already closed.)
     while (openBuys.length > 0) {
       const top = openBuys[openBuys.length - 1];
       if (top.fill === null || closeUsdc < top.fill * (1 + retrace)) break;
@@ -213,7 +214,6 @@ await runBars({
       if (qty === null || qty === 0n) break;
       const value = state.value(SYMBOL, qty);
       const id = freshId();
-      pending.set(id, { kind: 'sell', level: top.level });
       orders.push({ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id });
       openBuys.pop();
       nextBuy = top.level;
