@@ -21,8 +21,8 @@
 import { runBars, type Bar, type BarsState, type BuyInput, type Fill, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-/** Grid step in basis points: one log-price level is 11 bps wide. */
-const GRID_BPS = 11;
+/** Grid step in basis points: one log-price level is 10 bps wide. */
+const GRID_BPS = 10;
 /** Retracement in basis points a slice must give back before it is closed. */
 const RETRACE_BPS = 9;
 /** Share of the starting cash bought as the long-biased core (55%). */
