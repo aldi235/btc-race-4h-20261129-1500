@@ -24,16 +24,16 @@ const SYMBOL = 'CBBTC';
 /** Grid step in basis points: one log-price level is 9 bps wide. */
 const GRID_BPS = 9;
 /** Retracement in basis points a slice must give back before it is closed. */
-const RETRACE_BPS = 9;
-/** Share of the starting cash bought as the long-biased core (65%). */
-const CORE_NUM = 65n;
+const RETRACE_BPS = 8;
+/** Share of the starting cash bought as the long-biased core (55%). */
+const CORE_NUM = 55n;
 const CORE_DEN = 100n;
 /** Bars of history before the first trade (the grid needs a level to anchor on). */
 const WARMUP_BARS = 40;
 /** One grid slice, in USDC. The minimum buy is $100, so slices are exactly that. */
 const SLICE_USDC = 100;
 /** Most grid slices open at once on either side (position stays within 0..100%). */
-const MAX_SLICES = 6;
+const MAX_SLICES = 5;
 /** Slippage cap per order, in bps: 1-minute moves are far smaller than this. */
 const MAX_SLIPPAGE_BPS = 300;
 
